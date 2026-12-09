@@ -18,6 +18,11 @@ Every model outputs P(player 1 wins) for one row per market at the decision time
   mb_full_path  + GRU over the 24h price path (trained from scratch)
   mb_full_ssl   + GRU pretrained by self-supervision on unlabeled price paths (frozen)
   mb_full_hpo   mb_full with per-fold hyperparameter choice on the inner validation slice
+If the table carries Kalshi columns (see deep/kalshi.py):
+  kalshi_mid    Kalshi mid-price where quoted, else the Polymarket price
+  venue_blend   logistic blend of the two venues' log-odds
+  mb_full_kalshi  mb_full + cross-venue disagreement, Kalshi spread and volume
+and every model is also simulated on Kalshi at the observed ask.
 """
 import argparse
 import json
@@ -92,7 +97,12 @@ FEATS = {
     "mb_full_ssl": (S_MKT + S_SPORT, U_MKT + U_SPORT, 16),
     "mb_full_hpo": (S_MKT + S_SPORT, U_MKT + U_SPORT, 0),
 }
-ALL = ["market", "market_cal", "a_elo", "a_logreg", "a_lgbm", "a_deep", "blend", "lgbm_resid"] + list(FEATS)
+HAS_K = "k_has" in tab.columns
+if HAS_K:
+    tab["k_diff"] = np.where(tab["k_has"] > 0, tab["k_logit"] - tab["mkt_logit"], 0.0)
+    FEATS["mb_full_kalshi"] = (S_MKT + S_SPORT + ["k_diff"], U_MKT + U_SPORT + ["k_has", "k_spread", "k_vol_log"], 0)
+    FEATS["mb_market_kalshi"] = (S_MKT + ["k_diff"], U_MKT + ["k_has", "k_spread", "k_vol_log"], 0)
+ALL = ["market", "market_cal", "a_elo", "a_logreg", "a_lgbm", "a_deep", "blend", "lgbm_resid"] + list(FEATS) + (["kalshi_mid", "venue_blend"] if HAS_K else [])
 models = a.models.split(",") if a.models and not a.holdout else ALL
 
 
@@ -117,6 +127,13 @@ def fit_predict(tr: np.ndarray, te: np.ndarray, log) -> dict:
         c = LogisticRegression(C=1e6, fit_intercept=False).fit(aug(X[tr]), y2)
         out["blend"] = c.predict_proba(X[te])[:, 1]
         log(f"blend weights market {c.coef_[0][0]:.3f} model_a {c.coef_[0][1]:.3f}")
+    if HAS_K and "kalshi_mid" in models:
+        out["kalshi_mid"] = np.where(tab["k_has"].to_numpy()[te] > 0, tab["k_mid"].fillna(0.5).to_numpy()[te], tab["p0"].to_numpy()[te])
+    if HAS_K and "venue_blend" in models:
+        X = np.column_stack([ML, tab["k_diff"].to_numpy()])
+        c = LogisticRegression(C=1e6, fit_intercept=False).fit(aug(X[tr]), y2)
+        out["venue_blend"] = c.predict_proba(X[te])[:, 1]
+        log(f"venue_blend weights polymarket {c.coef_[0][0]:.3f} kalshi-minus-polymarket {c.coef_[0][1]:.3f}")
     if "lgbm_resid" in models:
         Sx, Ux = tab[S_MKT + S_SPORT].to_numpy(float), tab[U_MKT + U_SPORT].to_numpy(float)
         cut = int(len(tr) * 0.8)
@@ -191,8 +208,14 @@ def evaluate(pred: pd.DataFrame, names, label: str) -> dict:
                 continue
             res["segments"][k][v] = {m: {"n": int(mk.sum()), "log_loss": float(pointwise_ll(clean[m], y)[mk].mean()),
                                          "vs_market": float((pointwise_ll(clean[m], y) - base)[mk].mean())} for m in names}
+    if HAS_K:
+        kk = clean["k_has"].to_numpy() > 0
+        res["kalshi_coverage"] = {"matched": int(clean["k_matched"].sum()), "two_sided": int(kk.sum()),
+                                  "median_spread": float(clean["k_spread"][kk].median()) if kk.any() else None}
+        res["kalshi_subset"] = {m: {"n": int(kk.sum()), "log_loss": float(pointwise_ll(clean[m], y)[kk].mean()),
+                                    "vs_market": block_bootstrap_diff(pointwise_ll(clean[m], y)[kk], base[kk], week[kk])} for m in names} if kk.sum() > 100 else {}
     for m in names:
-        if m == "market":
+        if m == "market" and not HAS_K:
             continue
         res["trading"][m] = {}
         for th in cfg["thetas"]:
@@ -203,6 +226,8 @@ def evaluate(pred: pd.DataFrame, names, label: str) -> dict:
                 row[mode] = econ.summarize(b, len(pred))
                 if mode == "executable" and len(b):
                     row["by_tier"] = {t: {"bets": int(len(g)), "roi": float(g["ret"].mean())} for t, g in b.groupby("tier")}
+            if HAS_K:
+                row["kalshi"] = econ.summarize(econ.simulate_kalshi(pred, pred[m], th, stake=cfg["stake"], vol_frac=cfg["vol_frac"]), len(pred))
             res["trading"][m][str(th)] = row
     return res
 

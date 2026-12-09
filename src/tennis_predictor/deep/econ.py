@@ -18,6 +18,29 @@ import pandas as pd
 from .metrics import block_bootstrap_mean, max_drawdown
 
 
+def simulate_kalshi(df: pd.DataFrame, q, theta: float, stake: float = 100.0, vol_frac: float = 0.10,
+                    taker: float = 0.07) -> pd.DataFrame:
+    """Buy on Kalshi at the observed hourly-close ask (not an estimate) plus the quadratic taker fee."""
+    q = np.asarray(q, dtype=float)
+    a1, a2 = df["k_ask1_exec"].to_numpy(), df["k_ask2_exec"].to_numpy()
+    mult = df["k_fee_mult"].fillna(1.0).to_numpy()
+    c1 = a1 + taker * mult * a1 * (1 - a1)
+    c2 = a2 + taker * mult * a2 * (1 - a2)
+    e1 = np.where(np.isfinite(c1), q - c1, -np.inf)
+    e2 = np.where(np.isfinite(c2), (1 - q) - c2, -np.inf)
+    side1 = e1 >= e2
+    edge, cost = np.where(side1, e1, e2), np.where(side1, c1, c2)
+    size = np.minimum(stake, vol_frac * df["k_vol"].fillna(0.0).to_numpy())
+    bet = (edge > theta) & (size > 0) & np.isfinite(q) & (df["suspect_live"].to_numpy() == 0) & (cost > 0.02) & (cost < 0.98)
+    y = df["y"].to_numpy()
+    win = np.where(side1, y, 1 - y)
+    ret = win / cost - 1.0
+    out = pd.DataFrame({"market_id": df["market_id"].to_numpy(), "gs": df["gs"].to_numpy(), "tier": df["tier"].to_numpy(),
+                        "side": np.where(side1, 1, 2), "edge": edge, "cost": cost, "ret": ret, "stake": size,
+                        "pnl": size * ret, "clv": np.nan, "win": win})
+    return out[bet].reset_index(drop=True)
+
+
 def simulate(df: pd.DataFrame, q, theta: float, executable: bool = True, stake: float = 100.0,
              min_trades: int = 3, vol_frac: float = 0.10) -> pd.DataFrame:
     """One row per bet. ``q`` = model probability that player 1 wins. Stakes are in dollars."""
@@ -69,7 +92,7 @@ def summarize(bets: pd.DataFrame, n_markets: int, n_boot: int = 2000) -> dict:
         "roi": float(bets["ret"].mean()), "roi_ci_low": bb["ci_low"], "roi_ci_high": bb["ci_high"],
         "p_roi_gt_0": bb["p_ge_0"], "weeks": bb["clusters"],
         "win_rate": float(bets["win"].mean()), "avg_cost": float(bets["cost"].mean()),
-        "avg_edge": float(bets["edge"].mean()), "clv": float(bets["clv"].mean(skipna=True)),
+        "avg_edge": float(bets["edge"].mean()), "clv": float(bets["clv"].mean(skipna=True)) if bets["clv"].notna().any() else None,
         "staked": float(bets["stake"].sum()), "pnl": float(bets["pnl"].sum()),
         "roi_dollar": float(bets["pnl"].sum() / max(bets["stake"].sum(), 1e-9)),
         "max_drawdown_units": max_drawdown(ordered["ret"].to_numpy()),

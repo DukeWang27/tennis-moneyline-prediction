@@ -26,6 +26,8 @@ w("Theoretical = buy at the decision-time price with no costs. Executable = buy 
 w("| model | min edge | theoretical bets | theoretical ROI | executable bets | executable ROI | 95% interval | closing-line value | max drawdown (stakes) | $ staked | $ profit |")
 w("|---|---|---|---|---|---|---|---|---|---|---|")
 for m, by in r["trading"].items():
+    if m == "market":
+        continue
     for th, row in by.items():
         t, e = row["theoretical"], row["executable"]
         tr = f"{t['roi']:+.1%}" if t["bets"] else "-"
@@ -34,7 +36,30 @@ for m, by in r["trading"].items():
               f"{e['roi_ci_high']:+.1%} | {e['clv']:+.3f} | {e['max_drawdown_units']:.1f} | {e['staked']:,.0f} | {e['pnl']:+,.0f} |")
         else:
             w(f"| {m} | {float(th):.2f} | {t['bets']} | {tr} | 0 | - | - | - | - | - | - |")
-cells = sum(len(v) for v in r["trading"].values())
+if any("kalshi" in row for by in r["trading"].values() for row in by.values()):
+    kc = r.get("kalshi_coverage", {})
+    w(f"\n## Trading simulation on Kalshi (observed ask, not an estimate)\n")
+    w(f"Markets matched to a Kalshi event: {kc.get('matched')}; with a two-sided quote at the decision time: {kc.get('two_sided')}; "
+      f"median quoted spread {kc.get('median_spread')}. Buy at the hourly-close ask after the decision plus the quadratic taker fee "
+      "(0.07 x p x (1-p) per contract); stake capped at 10% of pre-decision volume. 'market' here means: trade Kalshi using the Polymarket price as the forecast.\n")
+    w("| model | min edge | bets | ROI | 95% interval | P(ROI>0) | max drawdown (stakes) | $ staked | $ profit |")
+    w("|---|---|---|---|---|---|---|---|---|")
+    for m, by in r["trading"].items():
+        for th, row in by.items():
+            e = row.get("kalshi") or {"bets": 0}
+            if e["bets"]:
+                w(f"| {m} | {float(th):.2f} | {e['bets']} | {e['roi']:+.1%} | {e['roi_ci_low']:+.1%} to {e['roi_ci_high']:+.1%} | {e['p_roi_gt_0']:.2f} | "
+                  f"{e['max_drawdown_units']:.1f} | {e['staked']:,.0f} | {e['pnl']:+,.0f} |")
+            else:
+                w(f"| {m} | {float(th):.2f} | 0 | - | - | - | - | - | - |")
+    if r.get("kalshi_subset"):
+        w("\n### Forecast quality on markets quoted on both venues\n")
+        w("| model | markets | log loss | vs Polymarket price | 95% interval |")
+        w("|---|---|---|---|---|")
+        for m, d in sorted(r["kalshi_subset"].items(), key=lambda kv: kv[1]["log_loss"]):
+            v = d["vs_market"]
+            w(f"| {m} | {d['n']} | {d['log_loss']:.4f} | {v['mean']:+.4f} | {v['ci_low']:+.4f} to {v['ci_high']:+.4f} |")
+cells = sum(len(v) * (2 if any("kalshi" in x for x in v.values()) else 1) for v in r["trading"].values())
 w(f"\n{cells} model x threshold cells are shown. With that many comparisons a few will look good by chance: an interval "
   "that only just excludes zero is not evidence of an edge.\n")
 for k, seg in r["segments"].items():
