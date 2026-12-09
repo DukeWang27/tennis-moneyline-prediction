@@ -26,6 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.5"]
+deep = ["torch>=2.3", "tabulate>=0.9"]
 
 [project.scripts]
 tennis-download = "tennis_predictor.cli:download_main"
