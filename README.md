@@ -191,3 +191,14 @@ streamlit run streamlit_app.py
 ```
 
 > The original Jeff Sackmann ATP/WTA repositories may not always be available. Keep an attributable local or mirrored copy of the source data and review the CC BY-NC-SA terms before publishing or commercializing the app.
+
+## Deep-learning research branch (lower-tier tennis on Polymarket and Kalshi)
+
+Paper trading only. Start with `docs/DEEP_RESEARCH_REPORT.md` (verdict: better forecasts than the
+Polymarket price, confirmed on a locked holdout, but no tradeable edge after costs).
+
+* `docs/DEEP_AUDIT.md`: audit of the original code, leakage controls, holdout protocol
+* `docs/COLLECTOR.md`: Kalshi + Polymarket recorder (`python -m tennis_predictor.collect run --config configs/collect.yaml`)
+* `experiments/`: ablation, development, holdout and learning-curve tables; experiment registry
+* `src/tennis_predictor/deep/`: dataset, Model A (sport), Model B (market residual), trading simulation
+* `scripts/deep/paper_trade.py`: prospective paper-trading ledger
