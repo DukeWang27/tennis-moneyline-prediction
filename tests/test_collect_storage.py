@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from tennis_predictor.collect.books import summarize
+from tennis_predictor.collect.books import decode_levels, summarize
 from tennis_predictor.collect.db import FORBIDDEN_TRADE_FIELDS, SCHEMA_VERSION, Store
 from tennis_predictor.collect.util import parse_ts, price_or_none
 
@@ -21,7 +21,7 @@ def market(mid="m1", **over):
 
 
 def trade(i=0, **over):
-    t = {"venue": "polymarket", "trade_id": f"id{i}", "market_id": "m1", "contract_id": "t1", "ts": T0,
+    t = {"venue": "polymarket", "trade_id": f"id{i}", "market_id": "m1", "ts": T0,
          "side": "BUY", "price": 0.6, "size": 5.0, "outcome_index": 0, "tx_hash": "0xabc"}
     t.update(over)
     return t
@@ -31,7 +31,7 @@ def test_schema_creation_and_wal(tmp_path):
     path = str(tmp_path / "sub" / "db.sqlite")
     s = Store(path)
     tables = {r["name"] for r in s.q("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"venues", "markets", "rules", "quotes", "book_levels", "book_snapshots", "trades", "settlements",
+    assert {"venues", "markets", "rules", "quotes", "book_snapshots", "trades", "settlements",
             "market_state", "collector_runs", "heartbeats", "event_schedule", "meta"} <= tables
     assert s.q("PRAGMA journal_mode")[0][0] == "wal"
     assert s.q("SELECT value FROM meta WHERE key='schema_version'")[0][0] == str(SCHEMA_VERSION)
@@ -86,14 +86,21 @@ def test_quotes_written_on_change_or_max_interval():
 def test_book_dedup_by_content_hash():
     s = Store(":memory:")
     bids, asks = [{"price": "0.59", "size": "100"}], [{"price": "0.61", "size": "50"}]
-    assert s.record_book("polymarket", "m1", "t1", T0, bids, asks, 900) is True
-    assert s.record_book("polymarket", "m1", "t1", T1, list(reversed(bids)), asks, 900) is False  # unchanged
-    assert s.record_book("polymarket", "m1", "t1", T2, bids, asks, 900) is True                   # max interval
-    assert s.record_book("polymarket", "m1", "t2", T2, bids, asks, 900) is True                   # other contract
-    assert s.q("SELECT COUNT(*) FROM book_snapshots")[0][0] == 3
-    assert s.q("SELECT COUNT(*) FROM book_levels")[0][0] == 1   # identical depth stored once
+    bids2 = bids + [{"price": "0.50", "size": "1"}]
+    assert s.record_book("polymarket", "m1", 0, T0, bids2, asks, 900) is True
+    assert s.record_book("polymarket", "m1", 0, T0, bids, asks, 900) is False                    # same timestamp
+    assert s.record_book("polymarket", "m1", 0, T1, list(reversed(bids2)), asks, 900) is False   # unchanged
+    assert s.record_book("polymarket", "m1", 0, T2, bids2, asks, 900) is True                    # max interval
+    assert s.record_book("polymarket", "m1", 1, T2, bids2, asks, 900) is True                    # other outcome
+    assert s.record_book("polymarket", "m1", 0, "2026-12-09T12:41:00Z", bids, asks, 900) is True  # changed
+    assert s.q("SELECT COUNT(*) FROM book_snapshots")[0][0] == 4
+    assert len({r[0] for r in s.q("SELECT content_hash FROM book_snapshots")}) == 2
     r = s.q("SELECT * FROM book_snapshots ORDER BY ts")[0]
-    assert (r["best_bid"], r["best_ask"], r["n_bids"], r["n_asks"]) == (0.59, 0.61, 1, 1)
+    assert (r["best_bid"], r["best_ask"], r["n_bids"], r["n_asks"]) == (0.59, 0.61, 2, 1)
+    assert decode_levels(r["levels"]) == ([[0.59, 100.0], [0.5, 1.0]], [[0.61, 50.0]])           # best first
+    with pytest.raises(sqlite3.IntegrityError):                                                    # hard guarantee
+        s.con.execute("INSERT INTO book_snapshots(venue, market_id, outcome_index, ts, content_hash, levels)"
+                      " VALUES ('polymarket','m1',0,?, 'x', x'00')", (T0,))
 
 
 def test_book_metrics():
@@ -116,10 +123,11 @@ def test_trade_dedup_and_privacy_guard():
     assert s.q("SELECT COUNT(*) FROM trades")[0][0] == 3
     with pytest.raises(sqlite3.IntegrityError):
         s.con.execute("INSERT INTO trades(venue, trade_id, market_id, ts) VALUES ('polymarket','id0','m1',?)", (T0,))
+    assert s.insert_trades([trade(0, market_id="m2")]) == 1      # ids are scoped to a market
     for field in ("proxy_wallet", "name", "pseudonym", "bio", "profile_image"):
         with pytest.raises(ValueError):
             s.insert_trades([trade(9, **{field: "secret"})])
-    assert s.q("SELECT COUNT(*) FROM trades")[0][0] == 3
+    assert s.q("SELECT COUNT(*) FROM trades")[0][0] == 4
 
 
 def test_resume_after_restart_uses_database_state(tmp_path):
@@ -127,14 +135,14 @@ def test_resume_after_restart_uses_database_state(tmp_path):
     s = Store(path)
     s.upsert_market(market(), T0)
     s.record_quote("polymarket", "m1", T0, QUOTE, 1800)
-    s.record_book("polymarket", "m1", "t1", T0, [[0.59, 100]], [[0.61, 50]], 900)
+    s.record_book("polymarket", "m1", 0, T0, [[0.59, 100]], [[0.61, 50]], 900)
     s.insert_trades([trade(0)])
     s.set_trade_state("polymarket", "m1", T0, 10.0, "cursor-x")
     s.close()
 
     s = Store(path)  # new process: caches are empty, decisions must come from the DB
     assert s.record_quote("polymarket", "m1", T1, QUOTE, 1800) is False
-    assert s.record_book("polymarket", "m1", "t1", T1, [[0.59, 100]], [[0.61, 50]], 900) is False
+    assert s.record_book("polymarket", "m1", 0, T1, [[0.59, 100]], [[0.61, 50]], 900) is False
     assert s.insert_trades([trade(0)]) == 0
     assert s.upsert_market(market(), T1) is False
     st = s.trade_state("polymarket", "m1")

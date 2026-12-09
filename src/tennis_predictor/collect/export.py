@@ -12,12 +12,12 @@ from .db import Store
 from .util import jload
 
 _COMMON = """
-  m.venue, m.event_key, m.market_id, m.event_title, m.title AS market_title, m.league, m.series,
+  m.venue, m.event_key, m.market_id, m.contract_ids, m.event_title, m.title AS market_title, m.league, m.series,
   m.market_type, m.outcomes, m.game_start, m.game_start_first, m.tick_size, m.fee, m.status,
   s.winner_index, s.settlement_value, s.result AS settlement_result, s.resolved_at
 """
 
-BOOKS_SQL = "SELECT b.ts, b.contract_id, b.best_bid, b.best_ask, b.bid_size, b.ask_size, b.bid_depth_2c," \
+BOOKS_SQL = "SELECT b.ts, b.outcome_index, b.best_bid, b.best_ask, b.bid_size, b.ask_size, b.bid_depth_2c," \
     " b.ask_depth_2c, b.bid_depth_5c, b.ask_depth_5c, b.imbalance_5c, b.n_bids, b.n_asks," \
     " (SELECT q.last FROM quotes q WHERE q.venue=b.venue AND q.market_id=b.market_id AND q.ts<=b.ts" \
     "   ORDER BY q.ts DESC LIMIT 1) AS last," \
@@ -29,9 +29,9 @@ BOOKS_SQL = "SELECT b.ts, b.contract_id, b.best_bid, b.best_ask, b.bid_size, b.a
     "   ORDER BY q.ts DESC LIMIT 1) AS liquidity," + _COMMON + \
     " FROM book_snapshots b JOIN markets m ON m.venue=b.venue AND m.market_id=b.market_id" \
     " LEFT JOIN settlements s ON s.venue=m.venue AND s.market_id=m.market_id" \
-    " WHERE m.contract_ids LIKE '[\"' || b.contract_id || '\"%'"  # reference outcome only
+    " WHERE b.outcome_index=0"  # reference outcome only
 
-QUOTES_SQL = "SELECT q.ts, NULL AS contract_id, q.best_bid, q.best_ask, q.bid_size, q.ask_size," \
+QUOTES_SQL = "SELECT q.ts, 0 AS outcome_index, q.best_bid, q.best_ask, q.bid_size, q.ask_size," \
     " NULL AS bid_depth_2c, NULL AS ask_depth_2c, NULL AS bid_depth_5c, NULL AS ask_depth_5c," \
     " NULL AS imbalance_5c, NULL AS n_bids, NULL AS n_asks, q.last, q.volume, q.open_interest, q.liquidity," \
     + _COMMON + \
@@ -67,7 +67,7 @@ def iter_rows(store: Store, source: str = "books", venue: Optional[str] = None,
         sql += " AND s.market_id IS NOT NULL"
     sql += f" ORDER BY m.venue, m.event_key, m.market_id, {alias}.ts"
     for r in store.con.execute(sql, args):
-        outcomes = jload(r["outcomes"], [])
+        outcomes, contracts = jload(r["outcomes"], []), jload(r["contract_ids"], [])
         bid, ask = r["best_bid"], r["best_ask"]
         gs = r["game_start"]
         y = None  # 1 if the reference outcome (index 0 / YES) won, 0 if it lost, None if void or open
@@ -75,7 +75,7 @@ def iter_rows(store: Store, source: str = "books", venue: Optional[str] = None,
             y = 1 if r["winner_index"] == 0 else 0
         yield {
             "venue": r["venue"], "event_key": r["event_key"], "market_id": r["market_id"],
-            "contract_id": r["contract_id"], "snapshot_ts": r["ts"], "source": source,
+            "contract_id": contracts[0] if contracts else None, "snapshot_ts": r["ts"], "source": source,
             "market_type": r["market_type"], "league": r["league"], "series": r["series"],
             "event_title": r["event_title"], "market_title": r["market_title"],
             "outcome_0": outcomes[0] if outcomes else None, "outcome_1": outcomes[1] if len(outcomes) > 1 else None,

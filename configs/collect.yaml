@@ -42,7 +42,7 @@ venues:
 
   kalshi:
     enabled: true
-    requests_per_second: 1.5      # Kalshi answered 429 at 2-3 req/s during testing (trades endpoint)
+    requests_per_second: 1        # Kalshi answered 429 even at 1.5-2 req/s during testing (trades endpoint)
     # Schedule feed used for official start times (market.occurrence_datetime is only an estimate).
     milestone_types: [tennis_tournament_singles, tennis_tournament_doubles]
     # Series to record.  `python -m tennis_predictor.collect discover --tag Tennis --with-open-counts`

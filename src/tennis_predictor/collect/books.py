@@ -1,6 +1,8 @@
 """Order-book normalisation and derived liquidity metrics (venue independent)."""
 from __future__ import annotations
 
+import json
+import zlib
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .util import jdump, sha1, to_float
@@ -28,6 +30,19 @@ def clean_levels(levels: Iterable[Any], descending: bool) -> List[Level]:
     return sorted(agg.items(), key=lambda x: x[0], reverse=descending)
 
 
+def encode_levels(bids: List[Level], asks: List[Level]) -> bytes:
+    """zlib-compressed compact JSON ``[[[price, size], ...bids best first], [...asks best first]]``."""
+    return zlib.compress(jdump([[list(x) for x in bids], [list(x) for x in asks]]).encode("ascii"), 6)
+
+
+def decode_levels(blob: Optional[bytes]) -> Tuple[List[List[float]], List[List[float]]]:
+    """Inverse of :func:`encode_levels`: ``(bids, asks)`` as lists of ``[price, size]``."""
+    if not blob:
+        return [], []
+    bids, asks = json.loads(zlib.decompress(blob).decode("ascii"))
+    return bids, asks
+
+
 def depth_within(levels: List[Level], window: float, is_bid: bool) -> float:
     if not levels:
         return 0.0
@@ -45,10 +60,10 @@ def summarize(bids: Iterable[Any], asks: Iterable[Any]) -> Dict[str, Any]:
     bd2, ad2 = depth_within(b, 0.02, True), depth_within(a, 0.02, False)
     bd5, ad5 = depth_within(b, 0.05, True), depth_within(a, 0.05, False)
     tot = bd5 + ad5
-    bids_json, asks_json = jdump([list(x) for x in b]), jdump([list(x) for x in a])
+    blob = encode_levels(b, a)
     return {
-        "bids": b, "asks": a, "bids_json": bids_json, "asks_json": asks_json,
-        "content_hash": sha1(bids_json + "|" + asks_json),
+        "bids": b, "asks": a, "levels": blob,
+        "content_hash": sha1(jdump([b, a]))[:16],
         "best_bid": best_bid, "best_ask": best_ask,
         "bid_size": b[0][1] if b else None, "ask_size": a[0][1] if a else None,
         "bid_depth_2c": bd2, "ask_depth_2c": ad2, "bid_depth_5c": bd5, "ask_depth_5c": ad5,

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .config import VenueConfig
 from .db import Store
@@ -14,8 +14,8 @@ from .util import from_iso, iso
 class VenueCollector:
     """Tasks: ``listing`` (markets + quotes), ``books``, ``trades``, ``resolve``.
 
-    Each task returns ``(n_items, n_written)`` and commits its own transaction, so an
-    exception leaves the database at the last committed batch.
+    Each task returns ``(n_items, n_written)``.  Network requests are made outside write
+    transactions; an exception leaves the database at the last committed batch.
     """
 
     name = "venue"
@@ -28,6 +28,13 @@ class VenueCollector:
         self._volume: Dict[str, Optional[float]] = {}   # latest listing volume per market
         self._book_polled: Dict[str, datetime] = {}     # market_id -> last depth poll (this process)
         self._last_listing: Optional[str] = None
+        # Set by the scheduler: called between markets of the slow per-market tasks (trades,
+        # resolve) so that the time-critical depth polling keeps its cadence.
+        self.between_items: Optional[Callable[[], None]] = None
+
+    def _yield(self) -> None:
+        if self.between_items is not None:
+            self.between_items()
 
     def interval(self, task: str) -> float:
         c = self.cfg
@@ -43,7 +50,7 @@ class VenueCollector:
         raise NotImplementedError
 
     def fetch_books(self, markets: List[Any]) -> Iterator[Tuple[str, str, Any, Any, Optional[str]]]:
-        """Yield ``(market_id, contract_id, bids, asks, source_ts)``."""
+        """Yield ``(market_id, outcome_index, bids, asks, source_ts)``."""
         raise NotImplementedError
 
     def fetch_trades_page(self, market: Any, cursor: Optional[str]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
@@ -63,23 +70,21 @@ class VenueCollector:
         ts = iso(now)
         self.store.register_venue(self.name, self.base_urls, ts)
         self.before_listing(now)
+        # Fetch everything first: a write transaction is never held across network I/O, so the
+        # other venue's thread (and readers running check/export) are not blocked.
+        items = list(self.fetch_listing(now))
         n = written = 0
         self.store.begin()
         try:
-            for market, quote in self.fetch_listing(now):
+            for market, quote in items:
                 self.store.upsert_market(market, ts)
                 n += 1
                 if quote is not None:
                     self._volume[str(market["market_id"])] = quote.get("volume")
                     written += self.store.record_quote(self.name, market["market_id"], ts, quote,
                                                        self.cfg.quote_max_interval_s)
-                if n % 500 == 0:  # keep write transactions short for concurrent readers
-                    self.store.commit()
-                    self.store.begin()
+        finally:
             self.store.commit()
-        except BaseException:
-            self.store.commit()  # keep what was fetched; the heartbeat records the failure
-            raise
         self._last_listing = ts
         return n, written
 
@@ -109,28 +114,38 @@ class VenueCollector:
             return 0, 0
         ts = iso(now)
         n = written = 0
+        books = list(self.fetch_books(due))   # network first, then one short write transaction
         self.store.begin()
         try:
-            for market_id, contract_id, bids, asks, source_ts in self.fetch_books(due):
+            for market_id, outcome_index, bids, asks, source_ts in books:
                 n += 1
-                written += self.store.record_book(self.name, market_id, contract_id, ts, bids, asks,
+                written += self.store.record_book(self.name, market_id, outcome_index, ts, bids, asks,
                                                   self.cfg.book_max_interval_s, source_ts)
                 self._book_polled[str(market_id)] = now
         finally:
             self.store.commit()
         return n, written
 
-    def poll_trades_for(self, market: Any, now: datetime, volume: Optional[float] = None) -> int:
+    def _insert_trades(self, trades: List[Dict[str, Any]]) -> int:
+        self.store.begin()
+        try:
+            return self.store.insert_trades(trades)
+        finally:
+            self.store.commit()
+
+    def poll_trades_for(self, market: Any, now: datetime, volume: Optional[float] = None,
+                        max_pages: Optional[int] = None) -> int:
         """Head-poll until a page brings nothing new, then continue an unfinished backfill."""
         c, mid = self.cfg, market["market_id"]
+        max_pages = max_pages or c.max_trade_pages
         state = self.store.trade_state(self.name, mid)
         backfill = state["trade_backfill_cursor"] if state else None
         first_time = state is None
         new_total, cursor, pages = 0, None, 0
-        while pages < c.max_trade_pages:
+        while pages < max_pages:
             trades, nxt = self.fetch_trades_page(market, cursor)
             pages += 1
-            new = self.store.insert_trades(trades)
+            new = self._insert_trades(trades)
             new_total += new
             if not nxt or not trades:
                 cursor = None
@@ -143,9 +158,9 @@ class VenueCollector:
             backfill = cursor          # history deeper than max pages: resume next poll
         elif cursor is not None and backfill is None:
             backfill = cursor          # burst larger than max pages between polls
-        elif backfill and pages < c.max_trade_pages:
+        elif backfill and pages < max_pages:
             cursor = backfill
-            while pages < c.max_trade_pages and cursor:
+            while pages < max_pages and cursor:
                 try:
                     trades, nxt = self.fetch_trades_page(market, cursor)
                 except HttpError as e:
@@ -155,7 +170,7 @@ class VenueCollector:
                         break
                     raise
                 pages += 1
-                new_total += self.store.insert_trades(trades)
+                new_total += self._insert_trades(trades)
                 cursor = nxt if trades else None
             backfill = cursor
         self.store.set_trade_state(self.name, mid, iso(now), volume, backfill)
@@ -179,12 +194,9 @@ class VenueCollector:
             unchanged = r["last_trade_poll"] is not None and r["last_trade_volume"] == vol
             if (unchanged and not r["trade_backfill_cursor"]) or (r["last_trade_poll"] is None and not vol):
                 continue
-            self.store.begin()
-            try:
-                written += self.poll_trades_for(r, now, vol)
-            finally:
-                self.store.commit()
+            written += self.poll_trades_for(r, now, vol)
             n += 1
+            self._yield()
         return n, written
 
     def task_resolve(self, now: datetime) -> Tuple[int, int]:
@@ -200,20 +212,21 @@ class VenueCollector:
         by_id = {r["market_id"]: r for r in rows}
         for i in range(0, len(rows), size):
             chunk = rows[i:i + size]
-            for res in self.fetch_resolutions(chunk):
+            for res in list(self.fetch_resolutions(chunk)):
                 n += 1
                 mid = str(res["market_id"])
                 if res.get("state") != "settled":
                     self.store.set_status(self.name, mid, "closed")
                     continue
                 market = by_id.get(mid)
+                if market is not None and self.cfg.wants_trades(market["market_type"]):
+                    try:  # last chance to complete the tape before we stop looking at this market
+                        self.poll_trades_for(market, now, self._volume.get(mid),
+                                             max_pages=10 * self.cfg.max_trade_pages)
+                    except HttpError as e:
+                        self.log.warning("final trade poll failed market=%s err=%s", mid, e)
                 self.store.begin()
                 try:
-                    if market is not None and self.cfg.wants_trades(market["market_type"]):
-                        try:  # last chance to complete the tape before we stop looking at this market
-                            self.poll_trades_for(market, now, self._volume.get(mid))
-                        except HttpError as e:
-                            self.log.warning("final trade poll failed market=%s err=%s", mid, e)
                     settled += self.store.record_settlement(
                         self.name, mid, res.get("winner_index"), res.get("winner_label"), res.get("result"),
                         res.get("settlement_value"), res.get("resolved_at"), ts)
@@ -221,6 +234,7 @@ class VenueCollector:
                     self.store.commit()
                 self._volume.pop(mid, None)
                 self._book_polled.pop(mid, None)
+                self._yield()
         return n, settled
 
 

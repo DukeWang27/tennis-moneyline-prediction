@@ -75,7 +75,8 @@ def parse_settlement(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return out
 
 
-def normalize_trades(rows: List[Dict[str, Any]], market_id: str) -> List[Dict[str, Any]]:
+def normalize_trades(rows: List[Dict[str, Any]], market_id: str,
+                     tokens: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Whitelist-copy public trade prints.  Wallets, names, pseudonyms, bios and profile
     images are never read.  There is no venue trade id: the id is a hash of the public
     fields plus an occurrence counter for identical fills inside one transaction."""
@@ -89,13 +90,13 @@ def normalize_trades(rows: List[Dict[str, Any]], market_id: str) -> List[Dict[st
             continue
         side = (t.get("side") or "").upper() or None
         oi = t.get("outcome_index")
+        if not isinstance(oi, int) or isinstance(oi, bool):
+            oi = tokens.index(str(token)) if tokens and str(token) in tokens else None
         key = sha1(f"{tx}|{token}|{side}|{price}|{size}|{t.get('timestamp')}|{oi}")[:24]
         k = seen.get(key, 0)
         seen[key] = k + 1
-        out.append({"venue": "polymarket", "trade_id": f"{key}:{k}", "market_id": str(market_id),
-                    "contract_id": str(token) if token is not None else None, "ts": ts, "side": side,
-                    "price": price, "size": size, "outcome_index": oi if isinstance(oi, int) else None,
-                    "tx_hash": tx})
+        out.append({"venue": "polymarket", "market_id": str(market_id), "trade_id": f"{key}:{k}", "ts": ts,
+                    "side": side, "price": price, "size": size, "outcome_index": oi, "tx_hash": tx})
     return out
 
 
@@ -165,24 +166,26 @@ class PolymarketCollector(VenueCollector):
                         yield norm
 
     def fetch_books(self, markets: List[Any]):
-        token_market: Dict[str, str] = {}
+        token_market: Dict[str, Tuple[str, int]] = {}
         for r in markets:
             tokens = jload(r["contract_ids"], [])
-            for tok in (tokens if self.cfg.book_all_outcomes else tokens[:1]):
-                token_market[str(tok)] = r["market_id"]
+            for i, tok in enumerate(tokens if self.cfg.book_all_outcomes else tokens[:1]):
+                token_market[str(tok)] = (r["market_id"], i)
         for chunk in chunks(list(token_market), self.cfg.book_batch_size):
             books = self.http.post_json(CLOB + "/books", [{"token_id": t} for t in chunk]) or []
             for b in books:  # tokens without a live book are simply absent from the response
                 tok = str(b.get("asset_id"))
                 if tok in token_market:
-                    yield token_market[tok], tok, b.get("bids"), b.get("asks"), parse_ts(b.get("timestamp"))
+                    mid, i = token_market[tok]
+                    yield mid, i, b.get("bids"), b.get("asks"), parse_ts(b.get("timestamp"))
 
     def fetch_trades_page(self, market: Any, cursor: Optional[str]):
         d = self.http.get_json(DATA + "/v2/trades", {"condition": market["condition_id"],
                                                      "limit": self.cfg.trade_page_size, "cursor": cursor}) or {}
         page = d.get("pagination") or {}
         nxt = page.get("next_cursor") if page.get("has_more") else None
-        return normalize_trades(d.get("data") or [], market["market_id"]), nxt
+        tokens = [str(x) for x in jload(market["contract_ids"], [])]
+        return normalize_trades(d.get("data") or [], market["market_id"], tokens), nxt
 
     def fetch_resolutions(self, markets: List[Any]):
         ids = [r["market_id"] for r in markets]

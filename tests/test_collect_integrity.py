@@ -70,13 +70,13 @@ def test_expect_running_fails_when_stale():
 def test_crossed_and_locked_books():
     s = Store(":memory:")
     add_market(s, "1", "2026-12-09T13:00:00Z", iso(NOW))
-    s.record_book("polymarket", "1", "t1", iso(NOW), [[0.60, 10]], [[0.62, 10]], 900)
+    s.record_book("polymarket", "1", 0, iso(NOW), [[0.60, 10]], [[0.62, 10]], 900)
     assert integrity.exit_code(integrity.run_checks(s, NOW)) == 0
-    s.record_book("polymarket", "1", "t1", iso(NOW + timedelta(minutes=1)), [[0.61, 10]], [[0.61, 10]], 900)
+    s.record_book("polymarket", "1", 0, iso(NOW + timedelta(minutes=1)), [[0.61, 10]], [[0.61, 10]], 900)
     f = by_code(integrity.run_checks(s, NOW))
     assert f["locked_books"].level == "WARN" and f["crossed_books"].count == 0
     assert integrity.exit_code(list(f.values())) == 0 and integrity.exit_code(list(f.values()), strict=True) == 2
-    s.record_book("polymarket", "1", "t1", iso(NOW + timedelta(minutes=2)), [[0.65, 10]], [[0.61, 10]], 900)
+    s.record_book("polymarket", "1", 0, iso(NOW + timedelta(minutes=2)), [[0.65, 10]], [[0.61, 10]], 900)
     f = integrity.run_checks(s, NOW)
     assert by_code(f)["crossed_books"].level == "FAIL" and by_code(f)["crossed_books"].count == 1
     assert integrity.exit_code(f) == 1
@@ -107,8 +107,8 @@ def test_missing_final_hour_book_and_unsettled_markets():
     add_market(s, "late_listing", start, iso(NOW - timedelta(hours=2, minutes=20)))   # listed 20 min before start
     add_market(s, "totals", start, seen, mtype="tennis_match_totals")                 # books not collected
     add_market(s, "future", iso(NOW + timedelta(hours=2)), seen)
-    s.record_book("polymarket", "covered", "tcovered", iso(NOW - timedelta(hours=2, minutes=10)), [[0.5, 1]], [], 900)
-    s.record_book("polymarket", "early_only", "tearly_only", iso(NOW - timedelta(hours=5)), [[0.5, 1]], [], 900)
+    s.record_book("polymarket", "covered", 0, iso(NOW - timedelta(hours=2, minutes=10)), [[0.5, 1]], [], 900)
+    s.record_book("polymarket", "early_only", 0, iso(NOW - timedelta(hours=5)), [[0.5, 1]], [], 900)
     f = by_code(integrity.run_checks(s, NOW, book_market_types=["moneyline"]))
     assert f["no_book_in_final_hour"].count == 2 and f["no_book_in_final_hour"].level == "WARN"
     assert all(("early_only" in e) or ("none" in e) for e in f["no_book_in_final_hour"].examples)
@@ -243,7 +243,7 @@ def test_config_file_and_cli(tmp_path, capsys):
     data = file_config(tmp_path / "d")
     runner.run_once(data, transport=both_transport())
     s = Store(data.db_path)
-    s.record_book("kalshi", "X", "X", iso(NOW), [[0.7, 1]], [[0.6, 1]], 900)         # inject a crossed book
+    s.record_book("kalshi", "KXATPMATCH-26DEC09AAABBB-AAA", 0, iso(NOW + timedelta(hours=1)), [[0.7, 1]], [[0.6, 1]], 900)  # crossed
     s.close()
     capsys.readouterr()
     assert cli.main(["check", "--config", repo_cfg, "--data-dir", data.data_dir]) == 1

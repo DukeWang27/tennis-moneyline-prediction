@@ -1,7 +1,7 @@
 """Fetch historical Kalshi men's tennis match-winner markets (2026) + hourly bid/ask candles.
 
 Public market data only (no auth, no trading endpoints). Honest UA, global rate limit,
-<=3 threads, exponential backoff on 429. Resumable: tickers already present in the
+<=4 threads, exponential backoff on 429. Resumable: tickers already present in the
 output files are skipped.
 
 Usage:
@@ -24,7 +24,7 @@ UA = "tennis-research/1.0"
 OUT = "/tmp/claude-0/-home-user/3b466325-d3fb-588e-a169-56fe963ea25f/scratchpad/tml/kalshi"
 SERIES = ["KXATPMATCH", "KXATPCHALLENGERMATCH", "KXITFMATCH", "KXDAVISCUPMATCH", "KXUNITEDCUPMATCH"]
 MIN_CLOSE = "2026-01-01"
-RATE = 4.0            # max requests / second, all threads combined
+RATE = 3.7            # max requests / second, all threads combined
 _lock, _next, _wlock = threading.Lock(), [0.0], threading.Lock()
 NREQ = collections.Counter()
 
@@ -35,7 +35,7 @@ def log(*a):
 
 def get(path, **params):
     url = BASE + path + ("?" + urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")}) if params else "")
-    for attempt in range(8):
+    for attempt in range(9):
         with _lock:
             wait = _next[0] - time.time()
             _next[0] = max(time.time(), _next[0]) + 1.0 / RATE
@@ -44,11 +44,14 @@ def get(path, **params):
         NREQ["req"] += 1
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=60) as r:
+                if float(r.headers.get("x-ratelimit-remaining") or 999) < 2 * float(r.headers.get("x-ratelimit-cost") or 0):
+                    with _lock:  # token bucket nearly empty -> pause everyone briefly
+                        _next[0] = max(_next[0], time.time()) + 0.5
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             if e.code == 429 or e.code >= 500:
                 NREQ[str(e.code)] += 1
-                time.sleep(min(60, 2.0 * 2 ** attempt))
+                time.sleep(min(60, 1.0 * 2 ** attempt))
                 continue
             raise
         except (urllib.error.URLError, TimeoutError, ConnectionError):
@@ -160,53 +163,65 @@ def fetch_candles(out, interval=60):
     path = os.path.join(out, "kalshi_candles.jsonl")
     done = {c["ticker"] for c in load_jsonl(path) if not c.get("error")}
     todo = [m for m in load_jsonl(os.path.join(out, "kalshi_markets.jsonl")) if m["ticker"] not in done and m.get("open_time")]
-    todo.sort(key=lambda m: m["open_time"])
+    todo.sort(key=lambda m: (SERIES.index(m["series"]) if m["series"] in SERIES else 99, m["open_time"]))
     log("candles: done", len(done), "todo", len(todo))
-    # Batch endpoint: <=100 tickers and <=10000 candles per call, one shared time window.
-    batches, cur, lo, hi = [], [], None, None
+    # Post-cutoff ("live") markets: batch endpoint, <=100 tickers / <=10000 candles, one shared window.
+    # Pre-cutoff markets: only /historical/markets/{ticker}/candlesticks works (one call per market).
+    jobs, cur, lo, hi = [], [], None, None
     for m in todo:
+        if m["source"] != "/markets":
+            jobs.append(m)
+            continue
         a, b = ts(m["open_time"]) - 3600, ts(m["close_time"]) + 3600
         nlo, nhi = (a, b) if not cur else (min(lo, a), max(hi, b))
         if cur and (len(cur) >= 100 or (len(cur) + 1) * ((nhi - nlo) / 60 / interval + 1) > 9000):
-            batches.append((cur, lo, hi))
+            jobs.append((cur, lo, hi))
             cur, nlo, nhi = [], a, b
         cur.append(m)
         lo, hi = nlo, nhi
     if cur:
-        batches.append((cur, lo, hi))
+        jobs.append((cur, lo, hi))
     f, count = open(path, "a"), [0]
 
-    def write(rows):
+    def one(m):
+        a, b = ts(m["open_time"]) - 3600, ts(m["close_time"]) + 3600
+        paths = ["/historical/markets/%s/candlesticks" % m["ticker"], "/series/%s/markets/%s/candlesticks" % (m["series"], m["ticker"])]
+        err = None
+        for p in (paths if m["source"] != "/markets" else paths[::-1]):
+            try:
+                cs, s0 = [], a
+                while s0 < b:  # <=5000 candles per call
+                    e0 = min(b, s0 + 4500 * 60 * interval)
+                    cs += get(p, period_interval=interval, start_ts=s0, end_ts=e0).get("candlesticks") or []
+                    s0 = e0
+                return {"ticker": m["ticker"], "candles": parse_candles(cs)}
+            except Exception as e:  # noqa: BLE001
+                err = repr(e)[:200]
+        return {"ticker": m["ticker"], "error": True, "msg": err}
+
+    def work(job):
+        if isinstance(job, dict):
+            rows = [one(job)]
+        else:
+            ms, a, b = job
+            try:
+                d = get("/markets/candlesticks", market_tickers=",".join(m["ticker"] for m in ms),
+                        start_ts=a, end_ts=b, period_interval=interval)
+                got = {x["market_ticker"]: x.get("candlesticks") or [] for x in d.get("markets") or []}
+            except Exception:  # noqa: BLE001  (batch failed -> per-market calls)
+                got = {}
+            rows = [{"ticker": m["ticker"], "candles": parse_candles(got[m["ticker"]])} if m["ticker"] in got else one(m) for m in ms]
         with _wlock:
             for r in rows:
                 f.write(json.dumps(r) + "\n")
-            f.flush()
             before = count[0]
             count[0] += len(rows)
             if before // 500 != count[0] // 500:
+                f.flush()
                 log("candles progress", count[0], "/", len(todo), dict(NREQ))
 
-    def one(m):
-        try:
-            d = get("/series/%s/markets/%s/candlesticks" % (m["series"], m["ticker"]), period_interval=interval,
-                    start_ts=ts(m["open_time"]) - 3600, end_ts=ts(m["close_time"]) + 3600)
-            return {"ticker": m["ticker"], "candles": parse_candles(d.get("candlesticks") or [])}
-        except Exception as e:  # noqa: BLE001
-            return {"ticker": m["ticker"], "error": True, "msg": repr(e)[:200]}
-
-    def work(batch):
-        ms, a, b = batch
-        try:
-            d = get("/markets/candlesticks", market_tickers=",".join(m["ticker"] for m in ms),
-                    start_ts=a, end_ts=b, period_interval=interval)
-            got = {x["market_ticker"]: x.get("candlesticks") or [] for x in d.get("markets") or []}
-            rows = [{"ticker": m["ticker"], "candles": parse_candles(got[m["ticker"]])} if m["ticker"] in got else one(m) for m in ms]
-        except Exception:  # noqa: BLE001  (batch failed -> fall back to per-market calls)
-            rows = [one(m) for m in ms]
-        write(rows)
-
-    with ThreadPoolExecutor(3) as ex:
-        list(ex.map(work, batches))
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(work, jobs))
     f.close()
     log("candles finished", count[0], dict(NREQ))
 

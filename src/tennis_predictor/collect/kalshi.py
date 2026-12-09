@@ -62,9 +62,9 @@ def normalize_trades(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             size = to_float(t.get("count"))
         if not t.get("trade_id") or ts is None or price is None or size is None:
             continue
-        out.append({"venue": "kalshi", "trade_id": str(t["trade_id"]), "market_id": t.get("ticker"),
-                    "contract_id": t.get("ticker"), "ts": ts, "side": t.get("taker_side"),
-                    "price": price, "size": size, "outcome_index": 0, "tx_hash": None})
+        out.append({"venue": "kalshi", "market_id": t.get("ticker"), "trade_id": str(t["trade_id"]), "ts": ts,
+                    "side": t.get("taker_side"), "price": price, "size": size, "outcome_index": 0,
+                    "tx_hash": None})
     return out
 
 
@@ -204,7 +204,7 @@ class KalshiCollector(VenueCollector):
                 ticker = ob.get("ticker")
                 if ticker:
                     bids, asks = book_from_orderbook(ob)
-                    yield ticker, ticker, bids, asks, None
+                    yield ticker, 0, bids, asks, None
 
     def fetch_trades_page(self, market: Any, cursor: Optional[str]):
         d = self.http.get_json(BASE + "/markets/trades", {

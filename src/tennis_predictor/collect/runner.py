@@ -137,6 +137,14 @@ def venue_loop(cfg: CollectConfig, vcfg: VenueConfig, stop: threading.Event, run
             store = Store(cfg.db_path)
             col = make_collector(cfg, vcfg, store, stop, transport)
             next_due: Dict[str, float] = {t: 0.0 for t in col.tasks}
+
+            def books_if_due(col=col, next_due=next_due) -> None:
+                if next_due["books"] <= time.monotonic() and not stop.is_set():
+                    start = time.monotonic()
+                    execute_task(col, "books", run_id)
+                    next_due["books"] = max(start + col.interval("books"), time.monotonic())
+
+            col.between_items = books_if_due
             while not stop.is_set():
                 now = time.monotonic()
                 ran = False

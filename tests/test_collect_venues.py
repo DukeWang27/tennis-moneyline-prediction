@@ -5,6 +5,7 @@ from datetime import timedelta
 from collect_fakes import (NOW, PSEUDONYM, TRADER_NAME, WALLET, client, config, k_market, kalshi_transport,
                            pm_trade, polymarket_transport)
 from tennis_predictor.collect import kalshi, polymarket
+from tennis_predictor.collect.books import decode_levels
 from tennis_predictor.collect.db import Store
 from tennis_predictor.collect.kalshi import KalshiCollector
 from tennis_predictor.collect.polymarket import PolymarketCollector
@@ -45,10 +46,9 @@ def test_polymarket_cycle_stores_markets_quotes_books_trades():
     assert (q["best_bid"], q["best_ask"], q["last"], q["volume"], q["accepting"]) == (0.59, 0.61, 0.6, 500.0, 1)
     # books: one batched POST, moneylines only (totals market is not in book_market_types)
     assert res["books"] == (2, 2) and t.count("/books") == 1
-    b = s.q("SELECT b.*, l.bids, l.asks FROM book_snapshots b JOIN book_levels l USING(content_hash)"
-            " WHERE b.contract_id='101001'")[0]
-    assert (b["best_bid"], b["best_ask"], b["market_id"]) == (0.59, 0.61, "101")
-    assert json.loads(b["bids"]) == [[0.59, 100.0], [0.55, 10.0]]         # best first
+    b = s.q("SELECT * FROM book_snapshots WHERE market_id='101'")[0]
+    assert (b["best_bid"], b["best_ask"], b["outcome_index"]) == (0.59, 0.61, 0)
+    assert decode_levels(b["levels"])[0] == [[0.59, 100.0], [0.55, 10.0]]  # best first
     assert b["source_ts"] is not None
     # trades: only the market with volume is polled
     assert res["trades"] == (1, 5) and count(s, "trades", "polymarket") == 5
@@ -94,6 +94,13 @@ def test_polymarket_trade_pagination_and_backfill_cursor():
     assert s.trade_state("polymarket", "101")["trade_backfill_cursor"] is None
 
 
+def test_polymarket_trade_outcome_index_falls_back_to_token_position():
+    row = pm_trade("0xt", "101002", "0xc101", 1796817600)
+    del row["outcome_index"]
+    assert polymarket.normalize_trades([row], "101", ["101001", "101002"])[0]["outcome_index"] == 1
+    assert polymarket.normalize_trades([row], "101")[0]["outcome_index"] is None
+
+
 def test_polymarket_identical_fills_in_one_transaction_are_kept():
     rows = [pm_trade("0xsame", "101001", "0xc101", 1796817600, size=2.0) for _ in range(3)]
     out = polymarket.normalize_trades(rows, "101")
@@ -107,7 +114,7 @@ def test_privacy_no_wallets_or_names_reach_the_database(tmp_path):
     cycle(pm_collector(s, t))
     assert count(s, "trades", "polymarket") == 5
     for trade in polymarket.normalize_trades(t.state["trades"]["0xc101"], "101"):
-        assert set(trade) == {"venue", "trade_id", "market_id", "contract_id", "ts", "side", "price", "size",
+        assert set(trade) == {"venue", "trade_id", "market_id", "ts", "side", "price", "size",
                               "outcome_index", "tx_hash"}
     s.con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     dump = "\n".join(s.con.iterdump())
@@ -186,10 +193,9 @@ def test_kalshi_cycle():
     qb = s.q("SELECT * FROM quotes WHERE market_id=?", (b,))[0]
     assert (qb["best_bid"], qb["best_ask"], qb["last"]) == (None, None, None)   # 0 / 1 mean "no quote"
     assert res["books"] == (2, 2)
-    bk = s.q("SELECT b.*, l.bids, l.asks FROM book_snapshots b JOIN book_levels l USING(content_hash)"
-             " WHERE contract_id=?", (a,))[0]
+    bk = s.q("SELECT * FROM book_snapshots WHERE market_id=?", (a,))[0]
     assert (bk["best_bid"], bk["best_ask"]) == (0.27, 0.28)                    # NO bid 0.72 -> YES ask 0.28
-    assert json.loads(bk["asks"]) == [[0.28, 260.01], [0.5, 9.0]]
+    assert decode_levels(bk["levels"])[1] == [[0.28, 260.01], [0.5, 9.0]]
     assert res["trades"] == (1, 3)
     tr = s.q("SELECT * FROM trades ORDER BY ts")[0]
     assert (tr["trade_id"], tr["price"], tr["size"], tr["side"], tr["ts"]) == ("t0", 0.28, 3.5, "yes", "2026-12-09T11:00:00Z")
@@ -254,3 +260,20 @@ def test_book_tiering_near_markets_polled_faster():
     assert [r["market_id"] for r in col.due_book_markets(NOW + timedelta(seconds=300))] == ["101", "301"]
     # outside the window: 8 h after start nothing is polled any more
     assert col.due_book_markets(NOW + timedelta(hours=8)) == []
+
+
+def test_no_write_transaction_is_held_during_network_calls():
+    """Two venue threads share one SQLite file: a request made inside a write transaction
+    would block the other venue for the duration of the HTTP call."""
+    for make, transport in ((pm_collector, polymarket_transport()), (k_collector, kalshi_transport())):
+        s = Store(":memory:")
+        seen = []
+
+        def guarded(*a, _t=transport, _s=s, _seen=seen):
+            _seen.append(_s.con.in_transaction)
+            return _t(*a)
+
+        col = make(s, transport)
+        col.http.transport = guarded
+        cycle(col)
+        assert len(seen) >= 4 and not any(seen)

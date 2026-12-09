@@ -111,10 +111,10 @@ def run_checks(store: Store, now: Optional[datetime] = None, settle_days: float 
         lambda r: f"{r['venue']}:{r['market_id']} start {r['game_start']} status {r['status']}")
 
     # 4. book sanity
-    rows = store.q("SELECT venue, contract_id, ts, best_bid, best_ask FROM book_snapshots"
+    rows = store.q("SELECT venue, market_id, ts, best_bid, best_ask FROM book_snapshots"
                    " WHERE best_bid IS NOT NULL AND best_ask IS NOT NULL AND best_bid > best_ask + 1e-9")
     add(FAIL, "crossed_books", rows, "book snapshots with best bid above best ask",
-        lambda r: f"{r['venue']}:{r['contract_id'][:24]} {r['ts']} {r['best_bid']}>{r['best_ask']}")
+        lambda r: f"{r['venue']}:{r['market_id']} {r['ts']} {r['best_bid']}>{r['best_ask']}")
     n = store.q("SELECT COUNT(*) n FROM book_snapshots WHERE best_bid IS NOT NULL AND best_ask IS NOT NULL"
                 " AND ABS(best_bid - best_ask) <= 1e-9")[0]["n"]
     add(WARN, "locked_books", n, "book snapshots with best bid equal to best ask")
@@ -144,16 +144,16 @@ def run_checks(store: Store, now: Optional[datetime] = None, settle_days: float 
                    " GROUP BY venue, condition_id HAVING n > 1")
     add(FAIL, "duplicate_markets", rows, "one contract (conditionId) stored under several market ids",
         lambda r: f"{r['venue']}:{r['condition_id']} x{r['n']}")
-    rows = store.q("SELECT venue, market_id, ts, COUNT(*) n FROM trades GROUP BY venue, market_id, contract_id, ts,"
+    rows = store.q("SELECT venue, market_id, ts, COUNT(*) n FROM trades GROUP BY venue, market_id, outcome_index, ts,"
                    " side, price, size, tx_hash HAVING n > 1")
     add(INFO, "identical_trade_rows", sum(r["n"] - 1 for r in rows),
         "trades identical in every stored field (legitimate multi-fills, kept as separate rows)")
     rows = store.q("SELECT s.venue, s.market_id FROM settlements s LEFT JOIN markets m"
                    " ON m.venue=s.venue AND m.market_id=s.market_id WHERE m.market_id IS NULL")
     add(FAIL, "orphan_settlements", rows, "settlements without a market row", lambda r: f"{r['venue']}:{r['market_id']}")
-    n = store.q("SELECT COUNT(*) n FROM book_snapshots b LEFT JOIN book_levels l ON l.content_hash=b.content_hash"
-                " WHERE l.content_hash IS NULL")[0]["n"]
-    add(FAIL, "missing_book_levels", n, "book snapshots whose depth content is missing")
+    rows = store.q("SELECT b.venue, b.market_id FROM book_snapshots b LEFT JOIN markets m"
+                   " ON m.venue=b.venue AND m.market_id=b.market_id WHERE m.market_id IS NULL GROUP BY 1, 2")
+    add(FAIL, "orphan_books", rows, "book snapshots without a market row", lambda r: f"{r['venue']}:{r['market_id']}")
     ic = store.q("PRAGMA quick_check")[0][0]
     out.append(Finding(FAIL if ic != "ok" else INFO, "sqlite_quick_check", int(ic != "ok"), f"PRAGMA quick_check: {ic}", []))
     return out
@@ -193,7 +193,6 @@ def stats(store: Store) -> Dict[str, Any]:
             "runs": r["n"], "ok": r["ok"], "last": r["last"], "download_bytes": r["bytes"],
             "requests": r["req"], "avg_secs": round(r["dur"] or 0, 2)}
     d["venues"] = venues
-    d["book_levels"] = store.q("SELECT COUNT(*) n FROM book_levels")[0]["n"]
     d["runs"] = [dict(r) for r in store.q("SELECT run_id, started_at, ended_at, command, exit_reason FROM collector_runs"
                                           " ORDER BY run_id DESC LIMIT 5")]
     try:

@@ -28,8 +28,7 @@ FORBIDDEN_TRADE_FIELDS = frozenset({
     "profile_image_optimized", "profileImage", "profileImageOptimized", "user", "maker", "taker",
     "maker_address", "taker_address", "owner",
 })
-TRADE_COLUMNS = ("venue", "trade_id", "market_id", "contract_id", "ts", "side", "price", "size",
-                 "outcome_index", "tx_hash")
+TRADE_COLUMNS = ("venue", "market_id", "trade_id", "ts", "side", "price", "size", "outcome_index", "tx_hash")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -80,26 +79,26 @@ CREATE TABLE IF NOT EXISTS quotes (           -- top of book from the listing en
   PRIMARY KEY (venue, market_id, ts)
 ) WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS book_levels (      -- full depth, stored once per distinct content
-  content_hash TEXT PRIMARY KEY, bids TEXT NOT NULL, asks TEXT NOT NULL) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS book_snapshots (
-  venue TEXT NOT NULL, contract_id TEXT NOT NULL, ts TEXT NOT NULL, market_id TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS book_snapshots (   -- full depth of one outcome's order book
+  venue TEXT NOT NULL, market_id TEXT NOT NULL,
+  outcome_index INTEGER NOT NULL,     -- index into markets.outcomes / contract_ids (0 = reference)
+  ts TEXT NOT NULL,
   source_ts TEXT,                     -- venue-side book timestamp when provided
   best_bid REAL, best_ask REAL, bid_size REAL, ask_size REAL,
   bid_depth_2c REAL, ask_depth_2c REAL, bid_depth_5c REAL, ask_depth_5c REAL,
   imbalance_5c REAL, n_bids INTEGER, n_asks INTEGER,
-  content_hash TEXT NOT NULL REFERENCES book_levels(content_hash),
-  PRIMARY KEY (venue, contract_id, ts)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS book_snapshots_market ON book_snapshots(venue, market_id, ts);
+  content_hash TEXT NOT NULL,         -- hash of the levels; equal hash = identical book
+  levels BLOB NOT NULL,               -- zlib(compact JSON [[bids...],[asks...]]), best first; books.decode_levels
+  UNIQUE (venue, market_id, outcome_index, ts)
+);
 
 CREATE TABLE IF NOT EXISTS trades (           -- public prints only; no trader identities
-  venue TEXT NOT NULL, trade_id TEXT NOT NULL, market_id TEXT NOT NULL, contract_id TEXT,
-  ts TEXT NOT NULL, side TEXT, price REAL, size REAL, outcome_index INTEGER, tx_hash TEXT,
-  PRIMARY KEY (venue, trade_id)
+  venue TEXT NOT NULL, market_id TEXT NOT NULL, trade_id TEXT NOT NULL,
+  ts TEXT NOT NULL, side TEXT, price REAL, size REAL,
+  outcome_index INTEGER,              -- which outcome's contract traded (price refers to it)
+  tx_hash TEXT,                       -- Polymarket transaction hash (public, on-chain)
+  PRIMARY KEY (venue, market_id, trade_id)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS trades_market ON trades(venue, market_id, ts);
 
 CREATE TABLE IF NOT EXISTS settlements (
   venue TEXT NOT NULL, market_id TEXT NOT NULL,
@@ -154,7 +153,7 @@ class Store:
         self.con.executescript(SCHEMA)
         self.con.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         self._last_quote: Dict[Tuple[str, str], Tuple[str, tuple]] = {}
-        self._last_book: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        self._last_book: Dict[Tuple[str, str, int], Tuple[str, str]] = {}
 
     def close(self) -> None:
         try:
@@ -299,18 +298,17 @@ class Store:
         return bool(cur.rowcount)
 
     # -- books ---------------------------------------------------------------------------
-    def record_book(self, venue: str, market_id: str, contract_id: str, ts: str, bids: Iterable[Any],
+    def record_book(self, venue: str, market_id: str, outcome_index: int, ts: str, bids: Iterable[Any],
                     asks: Iterable[Any], max_interval_s: float, source_ts: Optional[str] = None) -> bool:
         """Store a snapshot unless the book is identical to the last stored one for this contract
-        and that one is younger than ``max_interval_s``.  Depth itself is stored once per
-        distinct content (``book_levels``)."""
-        market_id, contract_id = str(market_id), str(contract_id)
+        and that one is younger than ``max_interval_s``."""
+        market_id, outcome_index = str(market_id), int(outcome_index)
         s = summarize(bids, asks)
-        key = (venue, contract_id)
+        key = (venue, market_id, outcome_index)
         last = self._last_book.get(key)
         if last is None:
-            r = self.con.execute("SELECT ts, content_hash FROM book_snapshots WHERE venue=? AND contract_id=?"
-                                 " ORDER BY ts DESC LIMIT 1", key).fetchone()
+            r = self.con.execute("SELECT ts, content_hash FROM book_snapshots WHERE venue=? AND market_id=?"
+                                 " AND outcome_index=? ORDER BY ts DESC LIMIT 1", key).fetchone()
             last = (r["ts"], r["content_hash"]) if r else None
         if last is not None:
             if last[0] >= ts:
@@ -318,13 +316,11 @@ class Store:
             if last[1] == s["content_hash"] and _secs_between(last[0], ts) < max_interval_s:
                 self._last_book[key] = last
                 return False
-        self.con.execute("INSERT OR IGNORE INTO book_levels VALUES (?,?,?)",
-                         (s["content_hash"], s["bids_json"], s["asks_json"]))
         cur = self.con.execute(
-            "INSERT OR IGNORE INTO book_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (venue, contract_id, ts, market_id, source_ts, s["best_bid"], s["best_ask"], s["bid_size"],
+            "INSERT OR IGNORE INTO book_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (venue, market_id, outcome_index, ts, source_ts, s["best_bid"], s["best_ask"], s["bid_size"],
              s["ask_size"], s["bid_depth_2c"], s["ask_depth_2c"], s["bid_depth_5c"], s["ask_depth_5c"],
-             s["imbalance_5c"], s["n_bids"], s["n_asks"], s["content_hash"]))
+             s["imbalance_5c"], s["n_bids"], s["n_asks"], s["content_hash"], s["levels"]))
         self._last_book[key] = (ts, s["content_hash"])
         return bool(cur.rowcount)
 
@@ -336,7 +332,7 @@ class Store:
             bad = FORBIDDEN_TRADE_FIELDS.intersection(t)
             if bad:
                 raise ValueError(f"refusing to store personal trade fields: {sorted(bad)}")
-            cur = self.con.execute("INSERT OR IGNORE INTO trades VALUES (?,?,?,?,?,?,?,?,?,?)",
+            cur = self.con.execute("INSERT OR IGNORE INTO trades VALUES (?,?,?,?,?,?,?,?,?)",
                                    tuple(t.get(c) for c in TRADE_COLUMNS))
             n += cur.rowcount
         return n

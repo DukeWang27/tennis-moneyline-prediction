@@ -55,7 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _print_stats(d: dict) -> None:
-    print(f"db: {d['db_path']}  size: {d['db_bytes'] / 1e6:.2f} MB  distinct book contents: {d['book_levels']}")
+    print(f"db: {d['db_path']}  size: {d['db_bytes'] / 1e6:.2f} MB")
     for venue, v in sorted(d["venues"].items()):
         print(f"\n[{venue}] events={v.get('events', 0)} status={v.get('market_status', {})}")
         print(f"  market types: {v.get('market_types', {})}")
