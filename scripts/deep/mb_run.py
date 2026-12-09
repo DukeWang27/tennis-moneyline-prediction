@@ -47,6 +47,8 @@ ap.add_argument("--config", default="configs/model_b.yaml")
 ap.add_argument("--holdout", action="store_true")
 ap.add_argument("--frozen", default=None)
 ap.add_argument("--models", default=None, help="comma list (development mode only)")
+ap.add_argument("--train-cap", type=int, default=0, help="keep only the most recent N training rows (learning curves)")
+ap.add_argument("--first-test-month", default=None)
 ap.add_argument("--ssl-paths", default=None, help="parquet with extra unlabeled paths for pretraining")
 a = ap.parse_args()
 cfg = yaml.safe_load(open(a.config))
@@ -234,7 +236,7 @@ def evaluate(pred: pd.DataFrame, names, label: str) -> dict:
 
 log = lambda s: print(s, flush=True)
 if not a.holdout:
-    months = sorted(m for m in GS.dt.strftime("%Y-%m").unique() if m >= cfg["first_test_month"])
+    months = sorted(m for m in GS.dt.strftime("%Y-%m").unique() if m >= (a.first_test_month or cfg["first_test_month"]))
     parts = []
     for mth in months:
         start = pd.Timestamp(mth + "-01", tz="UTC")
@@ -242,6 +244,8 @@ if not a.holdout:
         te = np.where(GS.dt.strftime("%Y-%m") == mth)[0]
         if len(tr) < 1000 or not len(te):
             continue
+        if a.train_cap:
+            tr = tr[-a.train_cap:]
         log(f"=== fold {mth}: train {len(tr)} test {len(te)}")
         out = fit_predict(tr, te, log)
         part = tab.iloc[te].drop(columns=["path", "path_mask"]).copy()
