@@ -1,6 +1,6 @@
 """Polymarket tennis moneylines: pre-match prices, player identity matching, tiers, fees.
 
-Inputs are produced by ``scripts/deep/pm_fetch_events.py`` (event dump -> moneyline CSV) and
+Inputs are produced by ``scripts/deep/pm_fetch_events.py`` + ``pm_extract_moneylines.py`` (event dump -> moneyline CSV) and
 ``scripts/deep/pm_fetch_prices.py`` (CLOB price history per market).
 """
 from __future__ import annotations
