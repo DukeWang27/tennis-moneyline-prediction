@@ -227,7 +227,39 @@ compacts. Verify a backup with `check --data-dir <dir containing the copy>`.
 
 ### Disk usage
 
-@@DISK@@
+Measured on 2026-12-09 (tennis off-season: 1,346 Polymarket markets / 699 moneylines and 638
+Kalshi markets listed; about 120 Polymarket and 140 Kalshi books inside the depth window, of
+which 30-50 per venue on the 60-second tier).
+
+First cycle on an empty database (`once`):
+
+| venue | wall time | requests | downloaded | markets | quotes | books | trades | settlements | DB growth |
+|---|---|---|---|---|---|---|---|---|---|
+| Polymarket | 27 s | 82 | 1.23 MB | 1,346 | 1,300 | 121 | 2,642 (60 markets) | 46 | 7.9 MB (4.9 MB rule texts, 1.8 MB market rows) |
+| Kalshi | 181 s | 169 (27 retried after 429) | 1.40 MB | 638 | 638 | 142 | 30,112 (60 markets) | 0 | 7.2 MB (5.1 MB trade backlog) |
+
+Steady state, both venues, from a 6 min 40 s `run` directly afterwards:
+
+| table | growth | rows | per row | extrapolated per day |
+|---|---|---|---|---|
+| `book_snapshots` (+ index) | 377 KB | 732 | ~515 B | ~81 MB |
+| `quotes` | 143 KB | 1,299 | ~110 B | ~31 MB |
+| `trades` | 311 KB | 1,815 | ~170 B | 5-20 MB (31k Kalshi + 3k Polymarket prints in the last 24 h for the ~245 markets polled so far) |
+| `markets` + `rules` | one-off | | ~4.3 KB per Polymarket market, ~2.4 KB per Kalshi market | 1-3 MB |
+| `heartbeats` | | | ~120 B | ~0.4 MB |
+
+That is roughly **0.12-0.14 GB per day, i.e. about 15-17 GB for four months at off-season
+volume**. These are extrapolations from under seven minutes of data, at the quietest time of the
+tennis year: from January (tour events, more markets in play) plan for a multiple of this.
+Budget **50-100 GB** of free disk and look at `stats` after the first week (it prints the
+database size and bytes per table). Download volume was about 0.45 GB per day (Polymarket
+listing pages are 0.78 MB per cycle).
+
+If disk becomes a problem, in order of effect: raise `near_book_interval_s` (60 -> 120 halves the
+largest table), lower `live_hours_after_start` or `depth_window_hours`, drop Kalshi series you
+do not need (set-winner, doubles), narrow `book_market_types`. Deleted rows are not returned to
+the file system until `VACUUM`.
+
 
 ## Venue notes (verified 2026-12-09 from this machine)
 
@@ -271,7 +303,7 @@ Base `https://api.elections.kalshi.com/trade-api/v2`, no authentication for mark
   comma-joined list is rejected). `orderbook_fp.yes_dollars` / `no_dollars` are resting bids,
   ascending. A NO bid at p is stored as a YES ask at 1 - p.
 * Trades: `GET /markets/trades?ticker=&limit=1000&cursor=`; fields `trade_id`, `created_time`,
-  `yes_price_dollars`, `count_fp`, `taker_side`. `side` in the database is the taker side
+  `yes_price_dollars`, `count_fp`, `taker_side`. `price` in the database is the YES price and `side` is the taker side
   (`yes` = taker bought YES).
 * Settlement: `GET /markets?tickers=a,b,...` (comma-joined works here). `status` goes
   `active` -> `closed` -> `determined`/`finalized`; `result` is `yes`, `no` or **`scalar`** with
@@ -285,9 +317,12 @@ Base `https://api.elections.kalshi.com/trade-api/v2`, no authentication for mark
   kept in `markets.extra`.
 * Fees are per series (`GET /series/{ticker}`: `fee_type`, `fee_multiplier`). The singles tour
   series use `quadratic_with_maker_fees`; Challenger and ITF use `quadratic`.
-* Rate limit: HTTP 429 `too_many_requests` appeared at 1.5-3 requests/second, mostly on
-  `/markets/trades`, `/events` and `/candlesticks` (about 15% of trade requests at 1.5 req/s;
-  the retries succeeded). The default is 1 req/s.
+* Rate limit: HTTP 429 `too_many_requests` came back for roughly 10-18% of `/markets/trades`
+  requests and a few `/events` requests, at 2 req/s and equally at 1 request per 2 s, while the
+  response still said `x-ratelimit-remaining: 26-39`. So from this machine it does not look
+  like our own budget being exhausted (requests leave through a shared proxy here); it may be
+  different on your machine. There is no `Retry-After`; the client waits for
+  `x-ratelimit-reset` (about 3 s) and every retry succeeded. The default is 1 req/s.
 
 **Tennis series** (`GET /series?category=Sports&tags=Tennis` returns 150 series; most are
 tournament-winner futures and one-off props). Match-level series, with what the API returned on

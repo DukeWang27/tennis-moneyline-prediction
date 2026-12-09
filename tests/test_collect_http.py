@@ -35,6 +35,14 @@ def test_retries_429_and_honours_retry_after():
     assert waited < 7.0 + 1.0 + 1.5 + 2 * 1.5 + 1   # plus bounded jittered backoff
 
 
+def test_kalshi_style_ratelimit_reset_header_is_honoured():
+    t = FakeTransport()
+    t.add("/x", sequence((429, {"x-ratelimit-reset": "9.5", "x-ratelimit-remaining": "30"}, {"error": "x"}), {"ok": 1}))
+    http = client(t, rng=random.Random(2))
+    assert http.get_json("https://h/x") == {"ok": 1}
+    assert http.fake_clock.t - 1000.0 >= 9.5
+
+
 def test_backoff_grows_exponentially_with_jitter_and_cap():
     http = client(FakeTransport(), backoff_base_s=1.0, backoff_max_s=30.0, rng=random.Random(0))
     for attempt in range(8):

@@ -151,7 +151,10 @@ class HttpClient:
                 if status not in RETRY_STATUS:
                     self.n_failures += 1
                     raise last
+                # Kalshi sends no Retry-After, only "x-ratelimit-reset: <seconds>"
                 retry_after = parse_retry_after(rh.get("retry-after"))
+                if retry_after is None and status == 429:
+                    retry_after = parse_retry_after(rh.get("x-ratelimit-reset"))
             except HttpError:
                 if last.status not in RETRY_STATUS:  # type: ignore[attr-defined]
                     raise
