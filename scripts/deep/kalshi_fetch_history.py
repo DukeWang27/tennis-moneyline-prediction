@@ -46,7 +46,7 @@ def get(path, **params):
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=60) as r:
                 if float(r.headers.get("x-ratelimit-remaining") or 999) < 2 * float(r.headers.get("x-ratelimit-cost") or 0):
                     with _lock:  # token bucket nearly empty -> pause everyone briefly
-                        _next[0] = max(_next[0], time.time()) + 0.5
+                        _next[0] = max(_next[0], time.time()) + 0.3
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             if e.code == 429 or e.code >= 500:
@@ -163,7 +163,8 @@ def fetch_candles(out, interval=60):
     path = os.path.join(out, "kalshi_candles.jsonl")
     done = {c["ticker"] for c in load_jsonl(path) if not c.get("error")}
     todo = [m for m in load_jsonl(os.path.join(out, "kalshi_markets.jsonl")) if m["ticker"] not in done and m.get("open_time")]
-    todo.sort(key=lambda m: (SERIES.index(m["series"]) if m["series"] in SERIES else 99, m["open_time"]))
+    # cheap batched post-cutoff markets first; the huge ITF pre-cutoff backlog last
+    todo.sort(key=lambda m: (m["source"] != "/markets", m["series"] == "KXITFMATCH", m["series"], m["open_time"]))
     log("candles: done", len(done), "todo", len(todo))
     # Post-cutoff ("live") markets: batch endpoint, <=100 tickers / <=10000 candles, one shared window.
     # Pre-cutoff markets: only /historical/markets/{ticker}/candlesticks works (one call per market).
@@ -174,7 +175,7 @@ def fetch_candles(out, interval=60):
             continue
         a, b = ts(m["open_time"]) - 3600, ts(m["close_time"]) + 3600
         nlo, nhi = (a, b) if not cur else (min(lo, a), max(hi, b))
-        if cur and (len(cur) >= 100 or (len(cur) + 1) * ((nhi - nlo) / 60 / interval + 1) > 9000):
+        if cur and (len(cur) >= 100 or m["series"] != cur[0]["series"] or (len(cur) + 1) * ((nhi - nlo) / 60 / interval + 1) > 9000):
             jobs.append((cur, lo, hi))
             cur, nlo, nhi = [], a, b
         cur.append(m)
