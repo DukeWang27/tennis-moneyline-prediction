@@ -184,4 +184,4 @@ class ModelB:
         mt = torch.from_numpy(mask.astype(np.float32)) if pt is not None else None
         logits = torch.stack([net(ml, s, u, pt, mt)[0] for net in self.nets])
         p = torch.sigmoid(logits)
-        return p.mean(0).numpy(), p.std(0).numpy()
+        return p.mean(0).numpy(), p.std(0, unbiased=False).numpy()

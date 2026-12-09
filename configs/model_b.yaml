@@ -1,0 +1,14 @@
+# Model B (market mispricing) protocol. Written before any 2026 market-outcome result was viewed.
+dev_end: "2026-10-01"          # development period: scheduled start before this date
+holdout_end: "2026-12-10"      # locked holdout: dev_end <= start < holdout_end (evaluated once)
+first_test_month: "2026-04"    # walk-forward: each month is predicted by models fitted on earlier months
+embargo_days: 1                # training rows must have started at least this long before the test month
+thetas: [0.0, 0.02, 0.04, 0.06, 0.10]   # minimum net edge per share required to bet
+stake: 100
+min_trades: 3
+vol_frac: 0.10
+model_b: {hidden: 32, dropout: 0.2, lr: 0.002, weight_decay: 0.01, epochs: 60, patience: 8, seeds: [0, 1, 2, 3, 4]}
+hpo_grid:                      # chosen per fold on the inner chronological validation slice only
+  - {hidden: 16, weight_decay: 0.1}
+  - {hidden: 32, weight_decay: 0.01}
+  - {hidden: 64, weight_decay: 0.001}
