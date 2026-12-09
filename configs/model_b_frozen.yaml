@@ -1,0 +1,19 @@
+# Frozen on development-period evidence only (markets starting before 2026-10-01), committed before
+# the locked holdout (2026-10-01 .. 2026-12-09) was evaluated. Do not edit after the holdout run.
+primary:
+  model: mb_full_ssl        # lowest development log loss, tightest interval (residual net, market + sport, pretrained path encoder)
+  venue: polymarket
+  theta: 0.02               # minimum net edge per share; chosen for bet count, not for development ROI
+  claims:
+    - "log loss lower than the Polymarket price (development: -0.0018, interval -0.0027 to -0.0009)"
+    - "executable ROI above zero (development: +6.3%, interval -2.9% to +15.2%: NOT established)"
+secondary:
+  - {model: blend, venue: polymarket, theta: 0.02}
+  - {model: blend, venue: kalshi, theta: 0.02}
+  - {model: mb_full_ssl, venue: kalshi, theta: 0.02}
+models: [market, market_cal, a_elo, a_logreg, a_lgbm, a_deep, blend, lgbm_resid, mb_market, mb_sport, mb_full,
+         mb_full_path, mb_full_ssl, mb_full_hpo, kalshi_mid, venue_blend]
+excluded:
+  mb_full_kalshi: "Kalshi history for ITF is missing in the development period (download incomplete) but present in the holdout; a network trained on that would face inputs it never saw."
+  mb_market_kalshi: "same reason"
+notes: "Every other model and threshold in the holdout report is descriptive only. Four trading claims are pre-specified; judge them at a Bonferroni level of 0.05/4."

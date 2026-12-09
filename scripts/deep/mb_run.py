@@ -129,6 +129,9 @@ def fit_predict(tr: np.ndarray, te: np.ndarray, log) -> dict:
         c = LogisticRegression(C=1e6, fit_intercept=False).fit(aug(X[tr]), y2)
         out["blend"] = c.predict_proba(X[te])[:, 1]
         log(f"blend weights market {c.coef_[0][0]:.3f} model_a {c.coef_[0][1]:.3f}")
+        if a.holdout:
+            json.dump({"w_market": float(c.coef_[0][0]), "w_model": float(c.coef_[0][1]), "fitted_on": "development period"},
+                      open(os.path.join(a.out, "blend.json"), "w"))
     if HAS_K and "kalshi_mid" in models:
         out["kalshi_mid"] = np.where(tab["k_has"].to_numpy()[te] > 0, tab["k_mid"].fillna(0.5).to_numpy()[te], tab["p0"].to_numpy()[te])
     if HAS_K and "venue_blend" in models:
@@ -261,6 +264,7 @@ if not a.holdout:
     json.dump(res, open(os.path.join(a.out, "dev_results.json"), "w"), indent=1)
 else:
     frozen = yaml.safe_load(open(a.frozen))
+    models = [m for m in frozen["models"] if m in ALL]
     tr = np.where(GS < DEV_END - pd.Timedelta(days=cfg["embargo_days"]))[0]
     te = np.where(GS >= DEV_END)[0]
     json.dump({"evaluated_at": str(pd.Timestamp.utcnow()), "frozen": frozen, "n_holdout": int(len(te))}, open(stamp, "w"), indent=1)
