@@ -1,0 +1,24 @@
+# Model A (sport-only) controlled ablations. Same data, same splits, same seed(s), same budget.
+# Selection uses val (2024-07..2024-12) only; test (2025-01..2025-09) is reported, never selected on.
+defaults:
+  data: {train_start: "2005-01-01", train_end: "2024-07-01", val_end: "2025-01-01", test_end: "2025-10-01"}
+  train: {epochs: 6, batch: 2048, lr: 0.002, seeds: [0]}
+experiments:
+  # --- stage 1: cheap ---
+  - {name: mlp_static,          model: {encoder: none, use_static: true}}                      # engineered features only
+  - {name: gru16_seq,           model: {encoder: gru, seq_len: 16, use_static: false}}        # sequences only
+  - {name: gru16_static,        model: {encoder: gru, seq_len: 16, use_static: true}}         # = existing network (v1 design)
+  - {name: lstm16_static,       model: {encoder: lstm, seq_len: 16, use_static: true}}
+  - {name: gru32_static,        model: {encoder: gru, seq_len: 32, use_static: true}}
+  - {name: gru64_static,        model: {encoder: gru, seq_len: 64, use_static: true}}
+  - {name: gru32_seq,           model: {encoder: gru, seq_len: 32, use_static: false}}
+  - {name: gru64_seq,           model: {encoder: gru, seq_len: 64, use_static: false}}
+  - {name: gru16_static_emb,    model: {encoder: gru, seq_len: 16, use_static: true, player_emb: 16}}
+  - {name: gru16_static_oppemb, model: {encoder: gru, seq_len: 16, use_static: true, player_emb: 16, opp_emb: true}}
+  - {name: gru16_static_attn,   model: {encoder: gru, seq_len: 16, use_static: true, attn_pool: true}}
+  - {name: gru16_static_mt,     model: {encoder: gru, seq_len: 16, use_static: true, multitask: 0.3}}
+  - {name: gru32_static_attn_mt, model: {encoder: gru, seq_len: 32, use_static: true, attn_pool: true, multitask: 0.3}}
+  # --- stage 2: expensive on 4 CPU cores ---
+  - {name: tf16_static,         model: {encoder: transformer, seq_len: 16, use_static: true}}
+  - {name: tf32_static,         model: {encoder: transformer, seq_len: 32, use_static: true}}
+  - {name: tf32_seq,            model: {encoder: transformer, seq_len: 32, use_static: false}}

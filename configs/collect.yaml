@@ -1,0 +1,77 @@
+# Market-data collector configuration.  See docs/COLLECTOR.md.
+#   python -m tennis_predictor.collect run --config configs/collect.yaml
+#
+# Public read-only endpoints only: no API keys, no trading.
+
+data_dir: data/collect            # SQLite DB, logs and lock file live here (override: --data-dir / COLLECT_DATA_DIR)
+db_name: market_data.sqlite
+log_level: INFO
+log_max_bytes: 20000000           # rotating log: 20 MB x 5 files
+log_backups: 5
+
+user_agent: tennis-research/1.0   # python-urllib's default UA is rejected (403) by the Polymarket CLOB host
+timeout_s: 30
+max_retries: 6                    # per request; exponential backoff with jitter, honours Retry-After
+backoff_base_s: 1.0
+backoff_max_s: 120
+
+# Applied to every venue unless overridden under venues.<name>.
+defaults:
+  listing_interval_s: 300         # discover markets + store top-of-book quotes
+  book_interval_s: 300            # full depth for markets starting within depth_window_hours
+  near_book_interval_s: 60        # full depth for markets starting within near_hours, and in play
+  trades_interval_s: 600          # trade tape (only markets whose volume changed)
+  resolve_interval_s: 1800        # settlements
+  depth_window_hours: 6
+  near_hours: 1
+  live_hours_after_start: 4       # keep recording depth this long after the scheduled start
+  quote_max_interval_s: 1800      # an unchanged quote is re-written at most this far apart
+  book_max_interval_s: 900        # an unchanged book is re-written at most this far apart
+  book_market_types: [moneyline]  # "*" = all kept market types
+  trade_market_types: [moneyline]
+
+venues:
+  polymarket:
+    enabled: true
+    requests_per_second: 3        # hard ceiling for this venue (all endpoints together)
+    tag_slugs: [tennis]           # add other Gamma tag slugs here, e.g. table-tennis, darts, cricket
+    market_types: ["*"]           # sportsMarketType values to keep; "*" = every typed sports market
+    include_untyped: false        # true also keeps futures/props (markets without sportsMarketType)
+    exclude_title_regex: null     # e.g. "\\(Doubles\\)" to drop doubles
+    book_all_outcomes: false      # binary books mirror each other; true stores both tokens
+
+  kalshi:
+    enabled: true
+    requests_per_second: 2        # Kalshi returned 429 at ~3 req/s during testing
+    # Schedule feed used for official start times (market.occurrence_datetime is only an estimate).
+    milestone_types: [tennis_tournament_singles, tennis_tournament_doubles]
+    # Series to record.  `python -m tennis_predictor.collect discover --tag Tennis --with-open-counts`
+    # lists candidates.  market_type is a label you choose (used by book/trade_market_types).
+    series:
+      - {ticker: KXATPMATCH, market_type: moneyline}            # ATP tour singles
+      - {ticker: KXWTAMATCH, market_type: moneyline}            # WTA tour singles
+      - {ticker: KXATPCHALLENGERMATCH, market_type: moneyline}  # ATP Challenger singles
+      - {ticker: KXWTACHALLENGERMATCH, market_type: moneyline}  # WTA 125 singles
+      - {ticker: KXITFMATCH, market_type: moneyline}            # ITF men's singles
+      - {ticker: KXITFWMATCH, market_type: moneyline}           # ITF women's singles
+      - {ticker: KXUNITEDCUPMATCH, market_type: moneyline}
+      - {ticker: KXDAVISCUPMATCH, market_type: moneyline}
+      - {ticker: KXATPDOUBLES, market_type: moneyline_doubles}
+      - {ticker: KXWTADOUBLES, market_type: moneyline_doubles}
+      - {ticker: KXATPCHALLENGERDOUBLES, market_type: moneyline_doubles}
+      - {ticker: KXITFDOUBLES, market_type: moneyline_doubles}
+      - {ticker: KXITFWDOUBLES, market_type: moneyline_doubles}
+      - {ticker: KXATPSETWINNER, market_type: set_winner}
+      - {ticker: KXWTASETWINNER, market_type: set_winner}
+      - {ticker: KXATPCHALLENGERSETWINNER, market_type: set_winner}
+      - {ticker: KXWTACHALLENGERSETWINNER, market_type: set_winner}
+      - {ticker: KXATPGTOTAL, market_type: total_games}
+      - {ticker: KXWTAGTOTAL, market_type: total_games}
+      - {ticker: KXATPGSPREAD, market_type: game_spread}
+      - {ticker: KXATPEXACTMATCH, market_type: exact_score}
+      - {ticker: KXWTAEXACTMATCH, market_type: exact_score}
+      # Other niche sports with open markets on 2026-12-09 (uncomment to record; add the matching
+      # milestone type, e.g. darts_match, to milestone_types for start times):
+      # - {ticker: KXDARTSMATCH, market_type: moneyline}
+      # - {ticker: KXTTELITEMATCH, market_type: moneyline}      # table tennis
+      # - {ticker: KXSQUASHMATCH, market_type: moneyline}

@@ -95,7 +95,8 @@ class StateEngine:
 
     # ------------------------------------------------------------------ snapshot
     def snapshot(self, p1: str, p2: str, *, day: int, surface: str, level: str, round_order: int,
-                 best_of: int, event_key: str, meta1: dict | None = None, meta2: dict | None = None):
+                 best_of: int, event_key: str, meta1: dict | None = None, meta2: dict | None = None,
+                 with_seq: bool = True):
         a, b = self.players[p1], self.players[p2]
         si = SURFACE_INDEX.get(surface, 0)
         static = np.zeros(STATIC_DIM, dtype=np.float32)
@@ -160,6 +161,8 @@ class StateEngine:
         v[60] = 1.0 if round_order <= 3 else 0.0
         v[61 + si] = 1.0
         v[61 + len(SURFACES) + LEVEL_INDEX.get(level, LEVEL_INDEX["O"])] = 1.0
+        if not with_seq:
+            return static, None, None
         return static, self._seq(a, day), self._seq(b, day)
 
     @staticmethod
