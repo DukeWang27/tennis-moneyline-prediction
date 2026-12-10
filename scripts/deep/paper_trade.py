@@ -5,8 +5,9 @@ usage:
   python scripts/deep/paper_trade.py settle ART_DIR BUILD_DIR LEDGER.jsonl
   python scripts/deep/paper_trade.py report LEDGER.jsonl
 
-ART_DIR holds what ma_predict_markets.py wrote (builder_forward.pkl, model_a_ckpt/fold2_seed*.pt)
-plus blend.json ({"w_market": .., "w_model": ..}; written by mb_run.py --holdout or by hand).
+ART_DIR holds builder_forward.pkl(.gz), model_a_ckpt/fold2_seed*.pt and blend.json; a ready-made
+copy is committed under artifacts/paper/. BUILD_DIR holds matches.parquet or matches.csv.gz (player
+names). Example:  python scripts/deep/paper_trade.py signal artifacts/paper artifacts/paper paper/ledger.jsonl
 
 signal  logs every resolvable market starting within --hours once (first sighting wins), with the
         live best bid/ask, the model probability and whether the paper rule would bet.
@@ -18,6 +19,7 @@ This is the prospective holdout: entries are timestamped before the match and ne
 """
 import argparse
 import glob
+import gzip
 import json
 import os
 import pickle
@@ -56,7 +58,8 @@ if a.cmd == "report":
         sys.exit("nothing settled yet")
     print(f"markets logged and settled: {len(rows)}")
     from tennis_predictor.deep.metrics import log_loss
-    print(f"log loss  model {log_loss(rows['p_model'], rows['y']):.4f}  market mid {log_loss(rows['mid'], rows['y']):.4f}")
+    print(f"log loss  model {log_loss(rows['p_model'], rows['y']):.4f}  market mid {log_loss(rows['mid'], rows['y']):.4f}  "
+          f"(two-sided books only: spread under 10 cents, n={int((rows['ask'] - rows['bid'] < 0.10).sum())})")
     b = rows[rows["bet_side"] > 0].sort_values("start")
     if len(b):
         wk = pd.to_datetime(b["start"]).dt.strftime("%G-%V").to_numpy()
@@ -73,8 +76,8 @@ from tennis_predictor.deep.features import LEVEL_INDEX, SURFACE_INDEX  # noqa: E
 from tennis_predictor.deep.polymarket import PlayerIndex, norm, tier_from_league  # noqa: E402
 
 state_path = os.path.join(art, "builder_live.pkl")
-src = state_path if os.path.exists(state_path) else os.path.join(art, "builder_forward.pkl")
-fw = pickle.load(open(src, "rb"))
+src = next(p for p in (state_path, os.path.join(art, "builder_forward.pkl"), os.path.join(art, "builder_forward.pkl.gz")) if os.path.exists(p))
+fw = pickle.load(gzip.open(src, "rb") if src.endswith(".gz") else open(src, "rb"))
 builder = fw["builder"]
 ledger = read(ledger_path)
 seen = {r["market_id"] for r in ledger}
@@ -90,7 +93,8 @@ if a.cmd == "signal":
     import torch
     from tennis_predictor.deep.model2 import ModelConfig, Trainer2
     blend = json.load(open(os.path.join(art, "blend.json")))
-    idx = PlayerIndex(pd.read_parquet(os.path.join(build, "matches.parquet")))
+    mp = os.path.join(build, "matches.parquet")
+    idx = PlayerIndex(pd.read_parquet(mp) if os.path.exists(mp) else pd.read_csv(os.path.join(build, "matches.csv.gz"), parse_dates=["date"]))
     states = [torch.load(p, weights_only=False) for p in sorted(glob.glob(os.path.join(art, "model_a_ckpt", "fold2_seed*.pt")))]
     now = pd.Timestamp.now(tz="UTC")
     new = []

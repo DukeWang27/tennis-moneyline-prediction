@@ -35,3 +35,6 @@ data/raw/
 outputs/
 surface_patch_backups/
 venv/
+
+# paper-trading live state (rebuilt from the committed snapshot plus settlements)
+artifacts/paper/builder_live.pkl
